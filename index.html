@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Task Planner</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Tasks">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="claude:search" content="A to-do list and task planner. Add tasks with a target, deadline, time required, expected budget and items needed, then tick items off and mark tasks done. Shows totals of pending time and budget.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f3f5f2;--card:#fff;--ink:#17241d;--mute:#5d6b63;--line:#d9e0da;--acc:#176b4d;--on:#fff;--bad:#a9361f}
+@media(prefers-color-scheme:dark){:root{--bg:#101512;--card:#19211c;--ink:#e8efe9;--mute:#9bab9f;--line:#2e3a32;--acc:#5fc79b;--on:#08231a;--bad:#ff8f78}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 14px 60px}
+h1{margin:0 0 12px;font-size:1.6rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+input,textarea{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+label{display:block;font-size:.82rem;color:var(--mute);margin-bottom:8px}
+button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;padding:7px 12px}
+button.pri,button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:var(--on)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+</style>
+</head>
+<body>
+<main>
+<h1>Task Planner</h1>
+<button type="button" class="pri" id="add" style="margin-bottom:12px">+ Add task</button>
+<form id="f" class="card" hidden>
+<label>Task *<input id="title" required maxlength="120" placeholder="e.g. Paint the bedroom"></label>
+<label>Target (what "finished" looks like)<input id="target" maxlength="200" placeholder="e.g. Two coats on all walls"></label>
+<div class="two">
+<label>Target date<input id="due" type="date"></label>
+<label>Budget expected (₹)<input id="budget" type="number" min="0" step="any" inputmode="decimal"></label>
+<label>Days expected<input id="total" type="number" min="0" step="any" inputmode="decimal"></label>
+<label>Days done so far<input id="spent" type="number" min="0" step="any" inputmode="decimal"></label>
+<label>Completed (%)<input id="progress" type="number" min="0" max="100" step="1" inputmode="numeric"></label>
+</div>
+<label>Items required (one per line, or separated by commas)<textarea id="items" rows="3" placeholder="Paint, Roller, Masking tape"></textarea></label>
+<div class="row"><button class="pri" id="save">Add task</button><button type="button" id="cancel">Cancel</button></div>
+</form>
+<div id="msg" role="status" style="color:var(--mute);margin-bottom:10px">Loading your tasks…</div>
+<style>#list .card:not(.det){padding:0;overflow:hidden}.task>.n{grid-column:1;grid-row:1}.task>b{grid-column:2;grid-row:1}.task{display:grid;grid-template-columns:2em 1fr auto;gap:4px 8px;width:100%;text-align:left;border:0;border-radius:0;padding:14px 12px}.task+.task{border-top:1px solid var(--line)}.task b{overflow-wrap:anywhere}.task>span:not(.n){grid-column:2/-1}.task>span.st{grid-column:3;grid-row:1;font-size:.85rem}.pend{color:var(--bad);font-weight:600}.ok{color:var(--acc);font-weight:600}.bar{display:block;height:10px;border-radius:5px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--acc)}.meta{color:var(--mute);font-size:.9rem;margin:6px 0;overflow-wrap:anywhere}.det h2{margin:0 0 8px;font-size:1.25rem;overflow-wrap:anywhere}.it{display:flex;gap:8px;align-items:center;color:var(--ink);font-size:.95rem;margin:6px 0}.it input{width:auto}.det input[type=range]{padding:0;border:0;accent-color:var(--acc)}.det .row{margin-top:12px}</style>
+<div id="list"></div>
+<div class="row" style="margin-top:20px"><button type="button" id="backup">Back up tasks</button><button type="button" id="restore">Restore backup</button><input type="file" id="file" accept=".json,application/json" hidden></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), F=['title','target','due','budget','total','spent','progress','items'];
+const KEY='taskplanner.v1';
+let tasks=[],col=null,shown=null,editing=null,asking=null,ready=false;
+
+function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids.filter(Boolean));return e}
+const money=n=>'₹'+Number(n||0).toLocaleString('en-IN');
+const time=m=>{const h=Math.floor(m/60),r=m%60;return h&&r?h+'h '+r+'m':h?h+'h':r+'m'};
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+const say=t=>{$('msg').textContent=t};
+
+async function put(t){
+  if(col){await col.doc(t.id).set(t)}
+  else{const i=tasks.findIndex(x=>x.id===t.id);i<0?tasks.push(t):tasks[i]=t;local()}
+}
+async function del(id){
+  if(col){await col.doc(id).delete()}
+  else{tasks=tasks.filter(x=>x.id!==id);local()}
+}
+function local(){
+  try{localStorage.setItem(KEY,JSON.stringify(tasks))}catch(e){say('This browser is blocking storage. Tasks will be lost when you close the page.')}
+  render();
+}
+async function attempt(fn){
+  try{await fn();return true}catch(e){say('Could not save that change. Please try again.');return false}
+}
+
+const pct=t=>t.done?100:Math.min(100,Math.max(0,t.progress||0));
+const days=t=>(t.spent||0)+' days done out of '+(t.total||0)+' days expected';
+const bar=t=>{const b=el('span',{className:'bar'},el('i',{}));b.firstChild.style.width=pct(t)+'%';return b};
+const flag=t=>el('span',{className:'st '+(t.done?'ok':'pend'),textContent:t.done?'✓ Completed':'Pending'});
+const go=id=>{shown=id;asking=null;render();scrollTo(0,0)};
+
+function render(){
+  const all=[...tasks].sort((a,b)=>a.created-b.created);
+  const t=all.find(x=>x.id===shown), formOpen=!$('f').hidden;
+  $('add').hidden=formOpen||!!shown;
+  if(formOpen){$('list').replaceChildren();return}
+  if(t){$('list').replaceChildren(details(t));return}
+  if(!all.length){$('list').replaceChildren(...(ready&&!shown?[el('p',{className:'meta',textContent:'No tasks yet.'})]:[]));return}
+  if(shown)return;
+  $('list').replaceChildren(el('div',{className:'card'},...all.map((t,i)=>
+    el('button',{type:'button',className:'task',onclick:()=>go(t.id)},
+      el('span',{className:'n',textContent:(i+1)+'.'}),el('b',{textContent:t.title}),flag(t),
+      el('span',{textContent:pct(t)+'% completed'}),bar(t),
+      el('span',{className:'meta',textContent:days(t),style:'margin:0'})))));
+}
+
+function details(t){
+  const line=(label,v)=>v&&el('div',{className:'meta',textContent:label+': '+v});
+  const date=d=>new Date(d).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});
+  const items=(t.items||[]).map((it,i)=>el('label',{className:'it'},
+    el('input',{type:'checkbox',checked:it.got,onchange:e=>{const items=t.items.map((x,j)=>j===i?{...x,got:e.target.checked}:x);attempt(()=>put({...t,items}))}}),
+    el('span',{textContent:it.name})));
+  const slide=el('input',{type:'range',min:0,max:100,step:5,onchange:e=>{const v=+e.target.value;attempt(()=>put({...t,progress:v,done:v===100}))}});
+  slide.value=pct(t);
+  const spent=el('input',{type:'number',min:0,step:'any',value:t.spent||0,onchange:e=>attempt(()=>put({...t,spent:Math.max(0,+e.target.value||0)}))});
+  return el('div',{},
+    el('button',{type:'button',textContent:'← All tasks',style:'margin-bottom:12px',onclick:()=>go(null)}),
+    el('div',{className:'card det'},
+      el('h2',{textContent:t.title}),
+      el('div',{className:'row'},el('span',{textContent:pct(t)+'% completed'}),flag(t)),
+      bar(t),
+      el('label',{style:'margin-top:8px'},'Slide to update progress',slide),
+      el('label',{},'Days done so far',spent),
+      el('div',{className:'meta',textContent:days(t)}),
+      el('label',{className:'it'},el('input',{type:'checkbox',checked:t.done,onchange:e=>attempt(()=>put({...t,done:e.target.checked,progress:!e.target.checked&&t.progress>=100?0:t.progress||0}))}),el('span',{textContent:'Mark as completed'})),
+      line('Date created',date(t.created)),
+      line('Target',t.target),
+      line('Target date',t.due&&date(t.due+'T00:00')),
+      line('Time required',t.minutes&&time(t.minutes)),
+      line('Budget expected',t.budget&&money(t.budget)),
+      items.length&&el('div',{className:'meta',textContent:'Items required:'}),
+      ...items,
+      el('div',{className:'row'},
+        el('button',{type:'button',textContent:'Edit',onclick:()=>edit(t)}),
+        el('button',{type:'button',textContent:asking===t.id?'Tap again to delete':'Delete',onclick:async()=>{
+          if(asking!==t.id){asking=t.id;render();return}
+          asking=null;const id=t.id;shown=null;if(!await attempt(()=>del(id)))shown=id;render()}}))));
+}
+
+function edit(t){
+  editing=t.id;
+  const v={title:t.title,target:t.target,due:t.due,budget:t.budget||'',total:t.total||'',spent:t.spent||'',progress:pct(t),items:(t.items||[]).map(x=>x.name).join('\n')};
+  F.forEach(k=>$(k).value=v[k]??'');
+  form(true);mode();render();$('f').scrollIntoView({behavior:'smooth'});
+}
+function mode(){$('save').textContent=editing?'Save changes':'Add task'}
+function form(on){$('f').hidden=!on;$('add').hidden=on}
+function reset(){editing=null;$('f').reset();mode();form(false);render()}
+$('add').onclick=()=>{form(true);render();$('title').focus()};
+$('cancel').onclick=reset;
+
+$('f').onsubmit=async e=>{
+  e.preventDefault();
+  if(!ready){say('Still loading. Please try again in a moment.');return}
+  const title=$('title').value.trim();if(!title)return;
+  const old=tasks.find(t=>t.id===editing);
+  const t={id:old?old.id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),
+    title,target:$('target').value.trim(),due:$('due').value,
+    budget:Math.max(0,+$('budget').value||0),
+    minutes:old?.minutes||0,
+    total:Math.max(0,+$('total').value||0),spent:Math.max(0,+$('spent').value||0),
+    progress:Math.min(100,Math.max(0,Math.round(+$('progress').value||0))),
+    items:$('items').value.split(/[\n,]+/).map(s=>s.trim()).filter(Boolean).map(name=>({name,got:!!old?.items?.find(x=>x.name===name)?.got})),
+    done:+$('progress').value>=100,created:old?old.created:Date.now()};
+  $('save').disabled=true;
+  if(await attempt(()=>put(t))){reset();say('');render()}
+  $('save').disabled=false;
+};
+
+const snap=()=>({editing,shown,open:!$('f').hidden,v:F.map(k=>$(k).value)});
+function restore(d){if(d&&d.v){editing=d.editing;shown=d.shown;form(d.open);F.forEach((k,i)=>$(k).value=d.v[i]);mode()}}
+window.claude?.hot?.snapshot?.(snap);
+window.claude?.hot?.ready?window.claude.hot.ready(restore):restore(window.claude?.hot?.data);
+
+function useLocal(){
+  try{tasks=JSON.parse(localStorage.getItem(KEY))||[]}catch(e){tasks=[]}
+  ready=true;say('');render();
+}
+(async()=>{
+  render();
+  if(!window.claude?.use)return useLocal();
+  const slow=setTimeout(()=>say('Your tasks are taking a while to load…'),10000);
+  const db=await window.claude.use('db'),user=await window.claude.use('user');
+  const id=db&&user?await user.id():null;
+  if(!id){clearTimeout(slow);return useLocal()}
+  col=db.collection('data/users/'+id);
+  col.onSnapshot(s=>{clearTimeout(slow);tasks=s.docs.map(d=>({...d.data()}));ready=true;say('');render()},
+    ()=>{clearTimeout(slow);say('Could not load your tasks. Close the page and open it again.')});
+})();
+
+$('backup').onclick=async()=>{
+  const name='tasks-backup-'+today()+'.json', file=new File([JSON.stringify(tasks)],name,{type:'application/json'});
+  if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]})}catch(e){if(e.name!=='AbortError')say('Could not back up. Please try again.')}return}
+  const a=el('a',{href:URL.createObjectURL(file),download:name});document.body.append(a);a.click();a.remove();
+};
+$('restore').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  try{
+    const list=JSON.parse(await f.text());
+    if(!Array.isArray(list)||!list.every(t=>t&&typeof t.id==='string'&&typeof t.title==='string'&&Number.isFinite(t.created)&&Array.isArray(t.items||[])))throw 0;
+    for(const t of list)await put(t);
+    say(list.length+' tasks restored.');
+  }catch(x){say('That file is not a Task Planner backup.')}
+};
+navigator.storage?.persist?.();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
